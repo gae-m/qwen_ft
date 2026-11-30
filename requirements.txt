@@ -1,0 +1,27 @@
+# ==============================================================================
+# Hugging Face Model, PEFT/LoRA & Checkpoint Ecosystem
+# ==============================================================================
+# Pinned <5.0.0 to preserve `torch_dtype`, `warmup_ratio`, and `Trainer` API compatibility
+transformers>=4.45.0,<5.0.0
+peft>=0.13.0
+accelerate>=0.34.0
+safetensors>=0.4.5
+huggingface-hub>=0.25.0
+datasets>=3.0.0
+
+# ==============================================================================
+# Evaluation Metrics (F1, VD-S, Pairwise P-C/P-V/P-B/P-R) & Utilities
+# ==============================================================================
+numpy>=1.26.0
+scikit-learn>=1.5.0
+scipy>=1.13.0
+tqdm>=4.66.0
+
+# ==============================================================================
+# Optional: FlashAttention-2 (Recommended for 8,192+ token context on A100/H100)
+# ==============================================================================
+# Keep commented during initial `pip install -r requirements.txt` because `flash-attn`
+# requires `torch` to already exist in the environment at build time.
+# Install separately via:
+#   pip install flash-attn>=2.6.3 --no-build-isolation
+# (If omitted, set `attn_implementation="sdpa"` in `AutoModel.from_pretrained`.)
