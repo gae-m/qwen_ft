@@ -70,10 +70,18 @@ $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{BCE}}(z, y) + \lambda_{\text{r
 
 Requires Python $\ge 3.10$, CUDA $\ge 12.1$, and PyTorch $\ge 2.2$.
 
-```bash
-pip install torch>=2.2.0 transformers>=4.45.0 peft>=0.13.0 accelerate>=0.34.0 safetensors
-pip install flash-attn --no-build-isolation
-```
+* CUDA(13.2):
+    ```bash
+    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+    pip install -r requirements-gpu.txt
+    pip install flash-attn --no-build-isolation
+    ```
+
+* CPU:
+    ```bash
+    pip install torch torchvision
+    pip install -r requirements.txt
+    ```
 
 *(If `flash-attn` is unavailable in your environment, set `attn_implementation="sdpa"` when loading `AutoModel` to use PyTorch's native scaled dot-product attention.)*
 

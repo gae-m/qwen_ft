@@ -1,0 +1,305 @@
+from collections.abc import Sequence
+from dataclasses import dataclass
+import importlib.util
+import inspect
+import logging
+from typing import Protocol
+
+import numpy as np
+import torch
+from tqdm import tqdm
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
+
+from data_utils import CCodeCleaner, CodeSample
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EncodedPrompt:
+    """Encoded prompt sequence alongside Head-and-Tail truncation metadata."""
+
+    sample_idx: int
+    input_ids: list[int]
+    was_truncated: bool
+    original_code_tokens: int
+    kept_code_tokens: int
+
+
+class VulnerabilityScorer(Protocol):
+    """Abstraction for models mapping C/C++ code samples to vulnerability probabilities."""
+
+    @property
+    def total_truncated_functions(self) -> int:
+        ...
+
+    def score_probabilities(
+        self, samples: Sequence[CodeSample], split_name: str = "unknown"
+    ) -> np.ndarray:
+        ...
+
+
+class TokenBudgetBatcher:
+    """Sorts sequences by length and packs them into token-bounded rectangular batches."""
+
+    def __init__(self, max_batch_tokens: int = 32768, max_batch_size: int = 32):
+        self._max_batch_tokens = max_batch_tokens
+        self._max_batch_size = max_batch_size
+
+    def build_batches(self, lengths: Sequence[int]) -> list[list[int]]:
+        sorted_indices = sorted(range(len(lengths)), key=lengths.__getitem__)
+        batches: list[list[int]] = []
+        current: list[int] = []
+
+        for idx in sorted_indices:
+            padded_len = ((lengths[idx] + 63) // 64) * 64
+            projected_tokens = (len(current) + 1) * padded_len
+
+            if current and (
+                projected_tokens > self._max_batch_tokens
+                or len(current) >= self._max_batch_size
+            ):
+                batches.append(current)
+                current = [idx]
+            else:
+                current.append(idx)
+
+        if current:
+            batches.append(current)
+        return batches
+
+
+class ZeroShotPromptBuilder:
+    """Encodes chat wrapper once and truncates C/C++ function tokens via Head-and-Tail."""
+
+    _SYSTEM_PROMPT = (
+        "You are a C/C++ security auditor. Analyze the provided function for memory "
+        "corruption, integer overflow, null pointer dereference, race conditions, or "
+        "injection vulnerabilities. Respond with exactly one word: Yes or No."
+    )
+    _SENTINEL = "<<<PRIMEVUL_CODE_SLOT>>>"
+
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, max_tokens: int = 8192):
+        self._tokenizer = tokenizer
+        self._prefix_ids, self._suffix_ids = self._encode_template()
+        overhead = len(self._prefix_ids) + len(self._suffix_ids)
+        self._max_code_tokens = max(64, max_tokens - overhead)
+
+    @property
+    def max_code_tokens(self) -> int:
+        return self._max_code_tokens
+
+    def build(self, sample: CodeSample) -> EncodedPrompt:
+        cleaned = CCodeCleaner.clean(sample.func)
+        code_ids = self._tokenizer(cleaned, add_special_tokens=False, truncation=False)["input_ids"]
+        original_len = len(code_ids)
+        truncated_ids, was_truncated = self._head_tail_truncate(code_ids)
+
+        return EncodedPrompt(
+            sample_idx=sample.idx,
+            input_ids=self._prefix_ids + truncated_ids + self._suffix_ids,
+            was_truncated=was_truncated,
+            original_code_tokens=original_len,
+            kept_code_tokens=len(truncated_ids),
+        )
+
+    def _encode_template(self) -> tuple[list[int], list[int]]:
+        messages = [
+            {"role": "system", "content": self._SYSTEM_PROMPT},
+            {"role": "user", "content": f"Is the following C/C++ function vulnerable?\n\n```c\n{self._SENTINEL}\n```"},
+        ]
+        rendered = self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        if rendered.count(self._SENTINEL) != 1:
+            raise ValueError("Chat template failed to preserve single code slot sentinel.")
+
+        prefix, suffix = rendered.split(self._SENTINEL)
+        return (
+            self._tokenizer.encode(prefix, add_special_tokens=False),
+            self._tokenizer.encode(suffix, add_special_tokens=False),
+        )
+
+    def _head_tail_truncate(self, token_ids: list[int]) -> tuple[list[int], bool]:
+        if len(token_ids) <= self._max_code_tokens:
+            return token_ids, False
+        half = self._max_code_tokens // 2
+        truncated = token_ids[:half] + token_ids[-(self._max_code_tokens - half) :]
+        return truncated, True
+
+
+class QwenZeroShotScorer:
+    """Zero-shot vulnerability scorer using `log P(Yes) - log P(No)` next-token log-odds."""
+
+    def __init__(
+        self,
+        model_id: str,
+        max_tokens: int = 8192,
+        max_batch_tokens: int = 32768,
+        max_batch_size: int = 32,
+        attn_implementation: str = "flash_attention_2",
+        device: str = "cuda",
+    ):
+        self._device = device if torch.cuda.is_available() else "cpu"
+        resolved_attn = self._resolve_attn_implementation(attn_implementation, self._device)
+
+        logger.info(
+            "Loading zero-shot model '%s' (device=%s, attn=%s, max_tokens=%d)",
+            model_id,
+            self._device,
+            resolved_attn,
+            max_tokens,
+        )
+        self._tokenizer = self._load_tokenizer(model_id)
+        self._model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            torch_dtype=torch.bfloat16,
+            attn_implementation=resolved_attn,
+        ).to(self._device).eval()
+
+        self._yes_ids = self._collect_single_token_ids(("Yes", "yes", "YES"))
+        self._no_ids = self._collect_single_token_ids(("No", "no", "NO"))
+        if not self._yes_ids or not self._no_ids:
+            raise ValueError(f"Tokenizer for {model_id} lacks single-token Yes/No IDs.")
+
+        self._last_logit_kwarg = self._detect_last_logit_kwarg()
+        self._prompt_builder = ZeroShotPromptBuilder(self._tokenizer, max_tokens=max_tokens)
+        self._batcher = TokenBudgetBatcher(max_batch_tokens, max_batch_size)
+        self._total_truncated_functions = 0
+
+        logger.info(
+            "Scorer ready (yes_ids=%s, no_ids=%s, max_code_tokens=%d, last_logit_kwarg=%s)",
+            self._yes_ids,
+            self._no_ids,
+            self._prompt_builder.max_code_tokens,
+            self._last_logit_kwarg,
+        )
+
+    @property
+    def total_truncated_functions(self) -> int:
+        return self._total_truncated_functions
+
+    @torch.inference_mode()
+    def score_probabilities(
+        self, samples: Sequence[CodeSample], split_name: str = "unknown"
+    ) -> np.ndarray:
+        if not samples:
+            return np.empty(0, dtype=np.float64)
+
+        encoded_prompts = self._encode_and_log_truncations(samples, split_name)
+        prompt_ids = [ep.input_ids for ep in encoded_prompts]
+        batches = self._batcher.build_batches([len(seq) for seq in prompt_ids])
+
+        logger.info(
+            "[%s] Scoring %d functions across %d token-budget batches",
+            split_name,
+            len(samples),
+            len(batches),
+        )
+
+        log_odds = np.zeros(len(prompt_ids), dtype=np.float64)
+        for batch_indices in tqdm(batches, desc=f"Scoring [{split_name}]", leave=False):
+            batch_seqs = [prompt_ids[idx] for idx in batch_indices]
+            scores = self._score_batch(batch_seqs)
+            for orig_idx, score in zip(batch_indices, scores):
+                log_odds[orig_idx] = score
+
+        return 1.0 / (1.0 + np.exp(-np.clip(log_odds, -60.0, 60.0)))
+
+    def _encode_and_log_truncations(
+        self, samples: Sequence[CodeSample], split_name: str
+    ) -> list[EncodedPrompt]:
+        encoded_prompts: list[EncodedPrompt] = []
+        truncated_indices: list[int] = []
+
+        for sample in samples:
+            encoded = self._prompt_builder.build(sample)
+            encoded_prompts.append(encoded)
+            if encoded.was_truncated:
+                truncated_indices.append(encoded.sample_idx)
+                logger.info(
+                    "[%s] Head-and-Tail truncation applied to function idx=%d (%d -> %d code tokens)",
+                    split_name,
+                    encoded.sample_idx,
+                    encoded.original_code_tokens,
+                    encoded.kept_code_tokens,
+                )
+
+        split_truncated_count = len(truncated_indices)
+        self._total_truncated_functions += split_truncated_count
+
+        logger.info(
+            "[%s] Total truncated functions in split: %d / %d (cumulative total=%d) | truncated idxs=%s",
+            split_name,
+            split_truncated_count,
+            len(samples),
+            self._total_truncated_functions,
+            truncated_indices,
+        )
+        return encoded_prompts
+
+    def _score_batch(self, batch_seqs: list[list[int]]) -> list[float]:
+        input_ids, attention_mask = self._left_pad_batch(batch_seqs)
+        logits = self._model(
+            input_ids=input_ids.to(self._device, non_blocking=True),
+            attention_mask=attention_mask.to(self._device, non_blocking=True),
+            **self._last_logit_kwarg,
+        ).logits[:, -1, :].float()
+
+        log_probs = torch.log_softmax(logits, dim=-1)
+        log_p_yes = torch.logsumexp(log_probs[:, self._yes_ids], dim=-1)
+        log_p_no = torch.logsumexp(log_probs[:, self._no_ids], dim=-1)
+        return (log_p_yes - log_p_no).cpu().tolist()
+
+    def _left_pad_batch(self, batch_seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        raw_max = max(len(seq) for seq in batch_seqs)
+        max_len = ((raw_max + 63) // 64) * 64
+        pad_id = self._tokenizer.pad_token_id
+
+        input_ids = torch.full((len(batch_seqs), max_len), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((len(batch_seqs), max_len), dtype=torch.long)
+
+        for row, seq in enumerate(batch_seqs):
+            input_ids[row, -len(seq) :] = torch.tensor(seq, dtype=torch.long)
+            attention_mask[row, -len(seq) :] = 1
+
+        return input_ids, attention_mask
+
+    @staticmethod
+    def _load_tokenizer(model_id: str) -> PreTrainedTokenizerBase:
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        return tokenizer
+
+    def _collect_single_token_ids(self, variants: tuple[str, ...]) -> list[int]:
+        ids: set[int] = set()
+        for word in variants:
+            encoded = self._tokenizer.encode(word, add_special_tokens=False)
+            if len(encoded) == 1:
+                ids.add(encoded[0])
+        return sorted(ids)
+
+    def _detect_last_logit_kwarg(self) -> dict[str, int]:
+        params = inspect.signature(self._model.forward).parameters
+        if "logits_to_keep" in params:
+            return {"logits_to_keep": 1}
+        if "num_logits_to_keep" in params:
+            return {"num_logits_to_keep": 1}
+        return {}
+
+    @staticmethod
+    def _resolve_attn_implementation(requested: str, device: str) -> str:
+        if requested != "flash_attention_2" or device != "cuda":
+            return "sdpa" if requested == "flash_attention_2" else requested
+        has_flash = importlib.util.find_spec("flash_attn") is not None
+        major_cc = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+        if not has_flash or major_cc < 8:
+            logger.warning(
+                "flash_attention_2 unavailable (installed=%s, SM=%d.x); falling back to 'sdpa'.",
+                has_flash,
+                major_cc,
+            )
+            return "sdpa"
+        return "flash_attention_2"
