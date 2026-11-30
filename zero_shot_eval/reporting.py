@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from metrics import CalibrationResult, PairedMetrics, UnpairedMetrics
+from scorer import SplitTruncationStats
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,10 @@ class EvaluationReport:
     """Complete two-step zero-shot PrimeVul evaluation report."""
 
     model_id: str
-    total_truncated_functions: int
+    total_truncation_events: int
+    unique_truncated_functions: int
+    unique_truncated_indices: list[int]
+    truncation_by_split: list[SplitTruncationStats]
     step1_unpaired_test: UnpairedEvaluationResult
     step2_paired_test: PairedEvaluationResult
 
@@ -46,10 +50,14 @@ class ConsoleReporter:
         s1 = report.step1_unpaired_test
         s2 = report.step2_paired_test
 
+        logger.info("Final Two-Step Evaluation Report:")
         lines = [
             "=" * 82,
             f"ZERO-SHOT PRIMEVUL EVALUATION: {report.model_id}",
-            f"Total Head-and-Tail Truncated Functions Across All Splits: {report.total_truncated_functions}",
+            (
+                f"Head-and-Tail Truncation Summary: unique_functions={report.unique_truncated_functions} "
+                f"(total_events_across_splits={report.total_truncation_events})"
+            ),
             "=" * 82,
             "[Step 1: Unpaired Evaluation -> primevul_test (calibrated on primevul_valid)]",
             ConsoleReporter._format_calibration(s1.calibration),
@@ -62,7 +70,8 @@ class ConsoleReporter:
             ConsoleReporter._format_paired_row("At tau=0.50", s2.paired_metrics_default),
             "=" * 82,
         ]
-        logger.info("\n%s", "\n".join(lines))
+        for line in lines:
+            logger.info("%s", line)
 
     @staticmethod
     def _format_calibration(cal: CalibrationResult) -> str:

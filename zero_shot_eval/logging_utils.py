@@ -2,6 +2,20 @@ import logging
 from pathlib import Path
 import sys
 
+from tqdm import tqdm
+
+
+class TqdmStreamHandler(logging.StreamHandler):
+    """Writes log lines via `tqdm.write` so active progress bars are never corrupted."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            tqdm.write(msg, file=self.stream)
+            self.flush()
+        except Exception:
+            self.handleError(record)
+
 
 class LoggingConfigurator:
     """Configures root logging to emit structured messages to both stdout and a log file."""
@@ -16,7 +30,7 @@ class LoggingConfigurator:
 
         formatter = logging.Formatter(fmt=cls._FORMAT, datefmt=cls._DATE_FORMAT)
 
-        stdout_handler = logging.StreamHandler(sys.stdout)
+        stdout_handler = TqdmStreamHandler(sys.stdout)
         stdout_handler.setLevel(level)
         stdout_handler.setFormatter(formatter)
 
@@ -30,7 +44,6 @@ class LoggingConfigurator:
         root_logger.addHandler(stdout_handler)
         root_logger.addHandler(file_handler)
 
-        # Suppress noisy third-party HTTP/tokenizer chatter unless warnings occur
         logging.getLogger("urllib3").setLevel(logging.WARNING)
         logging.getLogger("filelock").setLevel(logging.WARNING)
 

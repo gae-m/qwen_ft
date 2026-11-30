@@ -41,6 +41,19 @@ class ZeroShotEvaluationPipeline:
         self._unpaired_evaluator = UnpairedEvaluator(max_fpr=config.max_fpr)
         self._paired_evaluator = PairedEvaluator()
 
+    @staticmethod
+    def validate_inputs(config: EvaluationConfig) -> None:
+        """Verifies all configured dataset paths exist before loading the model onto GPU."""
+        paths_to_check = [
+            ("test_file", config.test_file),
+            ("test_paired_file", config.test_paired_file),
+            ("valid_file", config.valid_file),
+            ("valid_paired_file", config.valid_paired_file),
+        ]
+        for flag_name, path in paths_to_check:
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"Configured --{flag_name} does not exist: {path}")
+
     def run(self) -> EvaluationReport:
         logger.info("Starting Step 1: Unpaired Evaluation")
         step1_result = self._run_unpaired_step()
@@ -48,14 +61,19 @@ class ZeroShotEvaluationPipeline:
         logger.info("Starting Step 2: Paired Evaluation")
         step2_result = self._run_paired_step()
 
-        total_truncated = self._scorer.total_truncated_functions
+        unique_idxs = self._scorer.unique_truncated_indices
+        total_events = self._scorer.total_truncation_events
         logger.info(
-            "Completed full evaluation pipeline (total truncated functions=%d)",
-            total_truncated,
+            "Completed full evaluation pipeline (unique_truncated_functions=%d, total_truncation_events=%d)",
+            len(unique_idxs),
+            total_events,
         )
         return EvaluationReport(
             model_id=self._config.model_id,
-            total_truncated_functions=total_truncated,
+            total_truncation_events=total_events,
+            unique_truncated_functions=len(unique_idxs),
+            unique_truncated_indices=unique_idxs,
+            truncation_by_split=self._scorer.truncation_history,
             step1_unpaired_test=step1_result,
             step2_paired_test=step2_result,
         )
@@ -106,7 +124,10 @@ class ZeroShotEvaluationPipeline:
 
     def _calibrate_unpaired_split(self) -> CalibrationResult:
         if self._config.valid_file is None:
-            logger.warning("No --valid_file supplied; falling back to default threshold %.2f", self._config.default_threshold)
+            logger.warning(
+                "No --valid_file supplied; falling back to default threshold %.2f",
+                self._config.default_threshold,
+            )
             return self._default_calibration("default_threshold")
 
         valid_samples = self._loader.load_samples(self._config.valid_file)
@@ -118,7 +139,10 @@ class ZeroShotEvaluationPipeline:
 
     def _calibrate_paired_split(self) -> CalibrationResult:
         if self._config.valid_paired_file is None:
-            logger.warning("No --valid_paired_file supplied; falling back to default threshold %.2f", self._config.default_threshold)
+            logger.warning(
+                "No --valid_paired_file supplied; falling back to default threshold %.2f",
+                self._config.default_threshold,
+            )
             return self._default_calibration("default_threshold")
 
         valid_pairs = self._loader.load_pairs(self._config.valid_paired_file)
@@ -155,7 +179,9 @@ def parse_args() -> EvaluationConfig:
     parser.add_argument("--max_tokens", type=int, default=8192)
     parser.add_argument("--max_batch_tokens", type=int, default=32768)
     parser.add_argument("--max_batch_size", type=int, default=32)
+    parser.add_argument("--max_fpr", type=float, default=0.005)
     parser.add_argument("--attn_impl", type=str, default="flash_attention_2")
+    parser.add_argument("--device", type=str, default="cuda")
     args = parser.parse_args()
 
     return EvaluationConfig(
@@ -170,13 +196,16 @@ def parse_args() -> EvaluationConfig:
         max_tokens=args.max_tokens,
         max_batch_tokens=args.max_batch_tokens,
         max_batch_size=args.max_batch_size,
+        max_fpr=args.max_fpr,
         attn_implementation=args.attn_impl,
+        device=args.device,
     )
 
 
 def main() -> None:
     config = parse_args()
     LoggingConfigurator.configure(log_file=config.log_file, level_name=config.log_level)
+    ZeroShotEvaluationPipeline.validate_inputs(config)
 
     scorer = QwenZeroShotScorer(
         model_id=config.model_id,
@@ -189,6 +218,7 @@ def main() -> None:
     pipeline = ZeroShotEvaluationPipeline(
         config=config,
         scorer=scorer,
+        # loader=PrimeVulLoader(similarity_threshold=config.similarity_threshold),
         loader=PrimeVulLoader(),
     )
 

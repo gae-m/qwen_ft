@@ -26,11 +26,29 @@ class EncodedPrompt:
     kept_code_tokens: int
 
 
+@dataclass(frozen=True)
+class SplitTruncationStats:
+    """Head-and-Tail truncation summary for a single scored dataset split."""
+
+    split_name: str
+    total_samples: int
+    truncated_count: int
+    truncated_indices: list[int]
+
+
 class VulnerabilityScorer(Protocol):
     """Abstraction for models mapping C/C++ code samples to vulnerability probabilities."""
 
     @property
-    def total_truncated_functions(self) -> int:
+    def truncation_history(self) -> list[SplitTruncationStats]:
+        ...
+
+    @property
+    def total_truncation_events(self) -> int:
+        ...
+
+    @property
+    def unique_truncated_indices(self) -> list[int]:
         ...
 
     def score_probabilities(
@@ -140,32 +158,34 @@ class QwenZeroShotScorer:
         attn_implementation: str = "flash_attention_2",
         device: str = "cuda",
     ):
-        self._device = device if torch.cuda.is_available() else "cpu"
+        self._device = self._resolve_device(device)
         resolved_attn = self._resolve_attn_implementation(attn_implementation, self._device)
+        model_dtype = torch.bfloat16 if self._device.startswith("cuda") else torch.float32
 
         logger.info(
-            "Loading zero-shot model '%s' (device=%s, attn=%s, max_tokens=%d)",
+            "Loading zero-shot model '%s' (device=%s, dtype=%s, attn=%s, max_tokens=%d)",
             model_id,
             self._device,
+            model_dtype,
             resolved_attn,
             max_tokens,
         )
         self._tokenizer = self._load_tokenizer(model_id)
         self._model = AutoModelForCausalLM.from_pretrained(
             model_id,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=model_dtype,
             attn_implementation=resolved_attn,
         ).to(self._device).eval()
 
-        self._yes_ids = self._collect_single_token_ids(("Yes", "yes", "YES"))
-        self._no_ids = self._collect_single_token_ids(("No", "no", "NO"))
+        self._yes_ids = self._resolve_label_token_ids(("Yes", "yes", "YES"), (" Yes", " yes", " YES"))
+        self._no_ids = self._resolve_label_token_ids(("No", "no", "NO"), (" No", " no", " NO"))
         if not self._yes_ids or not self._no_ids:
             raise ValueError(f"Tokenizer for {model_id} lacks single-token Yes/No IDs.")
 
         self._last_logit_kwarg = self._detect_last_logit_kwarg()
         self._prompt_builder = ZeroShotPromptBuilder(self._tokenizer, max_tokens=max_tokens)
         self._batcher = TokenBudgetBatcher(max_batch_tokens, max_batch_size)
-        self._total_truncated_functions = 0
+        self._truncation_history: list[SplitTruncationStats] = []
 
         logger.info(
             "Scorer ready (yes_ids=%s, no_ids=%s, max_code_tokens=%d, last_logit_kwarg=%s)",
@@ -176,8 +196,19 @@ class QwenZeroShotScorer:
         )
 
     @property
-    def total_truncated_functions(self) -> int:
-        return self._total_truncated_functions
+    def truncation_history(self) -> list[SplitTruncationStats]:
+        return list(self._truncation_history)
+
+    @property
+    def total_truncation_events(self) -> int:
+        return sum(stat.truncated_count for stat in self._truncation_history)
+
+    @property
+    def unique_truncated_indices(self) -> list[int]:
+        unique_ids = {
+            idx for stat in self._truncation_history for idx in stat.truncated_indices
+        }
+        return sorted(unique_ids)
 
     @torch.inference_mode()
     def score_probabilities(
@@ -225,15 +256,20 @@ class QwenZeroShotScorer:
                     encoded.kept_code_tokens,
                 )
 
-        split_truncated_count = len(truncated_indices)
-        self._total_truncated_functions += split_truncated_count
+        stats = SplitTruncationStats(
+            split_name=split_name,
+            total_samples=len(samples),
+            truncated_count=len(truncated_indices),
+            truncated_indices=truncated_indices,
+        )
+        self._truncation_history.append(stats)
 
         logger.info(
-            "[%s] Total truncated functions in split: %d / %d (cumulative total=%d) | truncated idxs=%s",
+            "[%s] Total truncated functions in split: %d / %d (unique across splits=%d) | truncated idxs=%s",
             split_name,
-            split_truncated_count,
-            len(samples),
-            self._total_truncated_functions,
+            stats.truncated_count,
+            stats.total_samples,
+            len(self.unique_truncated_indices),
             truncated_indices,
         )
         return encoded_prompts
@@ -273,6 +309,12 @@ class QwenZeroShotScorer:
         tokenizer.padding_side = "left"
         return tokenizer
 
+    def _resolve_label_token_ids(
+        self, primary_variants: tuple[str, ...], fallback_variants: tuple[str, ...]
+    ) -> list[int]:
+        primary = self._collect_single_token_ids(primary_variants)
+        return primary if primary else self._collect_single_token_ids(fallback_variants)
+
     def _collect_single_token_ids(self, variants: tuple[str, ...]) -> list[int]:
         ids: set[int] = set()
         for word in variants:
@@ -290,8 +332,15 @@ class QwenZeroShotScorer:
         return {}
 
     @staticmethod
+    def _resolve_device(requested: str) -> str:
+        if requested.startswith("cuda") and not torch.cuda.is_available():
+            logger.warning("CUDA requested (%s) but unavailable; falling back to 'cpu'.", requested)
+            return "cpu"
+        return requested
+
+    @staticmethod
     def _resolve_attn_implementation(requested: str, device: str) -> str:
-        if requested != "flash_attention_2" or device != "cuda":
+        if requested != "flash_attention_2" or not device.startswith("cuda"):
             return "sdpa" if requested == "flash_attention_2" else requested
         has_flash = importlib.util.find_spec("flash_attn") is not None
         major_cc = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
