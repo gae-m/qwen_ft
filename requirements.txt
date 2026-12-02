@@ -25,3 +25,6 @@ tqdm>=4.66.0
 # Install separately via:
 #   pip install flash-attn>=2.6.3 --no-build-isolation
 # (If omitted, set `attn_implementation="sdpa"` in `AutoModel.from_pretrained`.)
+
+# packaging
+# ninja

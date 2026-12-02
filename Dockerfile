@@ -12,12 +12,12 @@ WORKDIR /root/qwen_ft
 
 COPY data/primevul.7z data/primevul.7z
 
-RUN --mount=type=bind,source=qwen_ft/requirements-gpu.txt,target=/tmp/requirements.txt \
+RUN --mount=type=bind,source=qwen_ft/requirements.txt,target=/tmp/requirements.txt \
     pip install --no-cache-dir -r /tmp/requirements.txt
 
-RUN pip install --no-cache-dir flash-attn --no-build-isolation
+RUN pip install --no-cache-dir flash-attn==2.8.3.post1+cu.13.0.torch.2.12 --extra-index-url https://wheels.astral.sh/simple/cu130/
 
 # Keep default RunPod entrypoint (starts SSH and JupyterLab)
-COPY startup.sh .
+COPY qwen_ft/container_startup.sh startup.sh
 RUN chmod +x startup.sh
 CMD ["./startup.sh"]
