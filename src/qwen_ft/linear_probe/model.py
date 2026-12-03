@@ -8,9 +8,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from backbone import QwenFrozenBackbone
-from data_utils import CodeSample
-from scorer import SplitTruncationStats
+from ..common.batching import SplitTruncationStats
+from ..common.data_utils import CodeSample
+from .backbone import QwenFrozenBackbone
 
 logger = logging.getLogger(__name__)
 

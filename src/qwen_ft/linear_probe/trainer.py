@@ -10,9 +10,9 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from backbone import CachedSplitFeatures
-from metrics import ThresholdCalibrator
-from probe_model import LinearClassificationHead
+from ..common.metrics import ThresholdCalibrator
+from .backbone import CachedSplitFeatures
+from .model import LinearClassificationHead
 
 logger = logging.getLogger(__name__)
 

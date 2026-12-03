@@ -1,51 +1,19 @@
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import logging
 from pathlib import Path
 
-from backbone import QwenFrozenBackbone
-from data_utils import PrimeVulLoader
-from evaluate import ZeroShotEvaluationPipeline
-from logging_utils import LoggingConfigurator
-from probe_model import LinearProbeScorer
-from probe_trainer import BCEProbeTrainer, ProbeTrainingConfig
-from reporting import ConsoleReporter, JsonReporter
+from ..common.config import parse_optional_path
+from ..common.data_utils import PrimeVulLoader
+from ..common.logging_utils import LoggingConfigurator
+from ..common.pipeline import PrimeVulEvaluationPipeline
+from ..common.reporting import ConsoleReporter, JsonReporter
+from .backbone import QwenFrozenBackbone
+from .config import ProbePipelineConfig
+from .model import LinearProbeScorer
+from .trainer import BCEProbeTrainer, ProbeTrainingConfig
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class ProbePipelineConfig:
-    """Single source of truth for frozen-backbone linear probe training and evaluation."""
-
-    model_id: str = "Qwen/Qwen2.5-Coder-3B"
-    train_file: Path = Path("data/primevul_train.jsonl")
-    valid_file: Path = Path("data/primevul_valid.jsonl")
-    test_file: Path = Path("data/primevul_test.jsonl")
-    valid_paired_file: Path | None = Path("data/primevul_valid_paired.jsonl")
-    test_paired_file: Path = Path("data/primevul_test_paired.jsonl")
-    cache_dir: Path | None = Path("cache/qwen3b_embeddings")
-    checkpoint_path: Path = Path("checkpoints/qwen3b_bce_linear_head.pt")
-    output_json: Path = Path("probe_bce_eval_results.json")
-    log_file: Path = Path("probe_bce_eval.log")
-    log_level: str = "INFO"
-    max_tokens: int = 16834
-    max_batch_tokens: int = 32768
-    max_batch_size: int = 32
-    eval_batch_size: int = 4096
-    max_fpr: float = 0.005
-    default_threshold: float = 0.50
-    attn_implementation: str = "flash_attention_2"
-    device: str = "cuda"
-    # Linear probe training hyperparameters
-    epochs: int = 25
-    train_batch_size: int = 256
-    learning_rate: float = 1e-3
-    weight_decay: float = 1e-2
-    dropout: float = 0.0
-    pos_weight_mode: str = "sqrt"
-    grad_clip_norm: float = 1.0
-    seed: int = 42
 
 
 def validate_all_inputs(config: ProbePipelineConfig) -> None:
@@ -54,27 +22,23 @@ def validate_all_inputs(config: ProbePipelineConfig) -> None:
         raise FileNotFoundError(f"Configured --train_file does not exist: {config.train_file}")
     if not config.valid_file.is_file():
         raise FileNotFoundError(f"Configured --valid_file does not exist: {config.valid_file}")
-    ZeroShotEvaluationPipeline.validate_inputs(config)
-
-
-def _optional_path(value: str) -> Path | None:
-    return None if value.strip().lower() in ("", "none", "null") else Path(value)
+    PrimeVulEvaluationPipeline.validate_inputs(config)
 
 
 def parse_args() -> ProbePipelineConfig:
     """Builds ProbePipelineConfig from defaults, overriding only flags passed on the CLI."""
     defaults = ProbePipelineConfig()
     parser = argparse.ArgumentParser(
-        description="Train and Evaluate a Linear Probe on Frozen Qwen2.5-Coder-3B",
+        description="Phase 2: Train and Evaluate a Linear Probe on Frozen Qwen2.5-Coder-3B",
         argument_default=argparse.SUPPRESS,
     )
     parser.add_argument("--model_id", type=str, help=f"Base model ID (default: {defaults.model_id})")
     parser.add_argument("--train_file", type=Path, help=f"Path to primevul_train.jsonl (default: {defaults.train_file})")
     parser.add_argument("--valid_file", type=Path, help=f"Path to primevul_valid.jsonl (default: {defaults.valid_file})")
     parser.add_argument("--test_file", type=Path, help=f"Path to primevul_test.jsonl (default: {defaults.test_file})")
-    parser.add_argument("--valid_paired_file", type=_optional_path, help=f"Path to primevul_valid_paired.jsonl or 'none' (default: {defaults.valid_paired_file})")
+    parser.add_argument("--valid_paired_file", type=parse_optional_path, help=f"Path to primevul_valid_paired.jsonl or 'none' (default: {defaults.valid_paired_file})")
     parser.add_argument("--test_paired_file", type=Path, help=f"Path to primevul_test_paired.jsonl (default: {defaults.test_paired_file})")
-    parser.add_argument("--cache_dir", type=_optional_path, help=f"Directory to cache extracted embeddings or 'none' (default: {defaults.cache_dir})")
+    parser.add_argument("--cache_dir", type=parse_optional_path, help=f"Directory to cache extracted embeddings or 'none' (default: {defaults.cache_dir})")
     parser.add_argument("--checkpoint_path", type=Path, help=f"Path to save trained linear head (default: {defaults.checkpoint_path})")
     parser.add_argument("--output_json", type=Path, help=f"Output JSON report path (default: {defaults.output_json})")
     parser.add_argument("--log_file", type=Path, help=f"Output log file path (default: {defaults.log_file})")
@@ -156,7 +120,7 @@ def main() -> None:
         summary.best_valid_f1,
     )
 
-    # 3. Evaluate on Step 1 (Unpaired) and Step 2 (Paired) using the exact same pipeline and metrics.
+    # 3. Evaluate on Step 1 (Unpaired) and Step 2 (Paired) using the shared evaluation pipeline.
     scorer = LinearProbeScorer(
         backbone=backbone,
         head=trained_head,
@@ -164,7 +128,7 @@ def main() -> None:
         eval_batch_size=config.eval_batch_size,
     )
     eval_config = replace(config, model_id=f"{config.model_id} [linear-probe:bce]")
-    eval_pipeline = ZeroShotEvaluationPipeline(
+    eval_pipeline = PrimeVulEvaluationPipeline(
         config=eval_config,
         scorer=scorer,
         loader=loader,

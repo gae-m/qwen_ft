@@ -96,12 +96,18 @@ class PrimeVulLoader:
         if "target" not in raw:
             raise ValueError(f"Missing required 'target' field at record {fallback_idx} in {path}")
 
+        target = int(raw["target"])
+        if target not in (0, 1):
+            raise ValueError(
+                f"Invalid 'target' value ({target}) at record {fallback_idx} in {path}; expected 0 or 1."
+            )
+
         raw_idx = raw.get("idx")
         sample_idx = int(raw_idx) if raw_idx is not None else fallback_idx
         return CodeSample(
             idx=sample_idx,
             func=raw.get("func") or "",
-            target=int(raw["target"]),
+            target=target,
             commit_id=raw.get("commit_id"),
         )
 

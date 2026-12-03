@@ -11,8 +11,8 @@ import torch
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
-from data_utils import CCodeCleaner, CodeSample
-from scorer import SplitTruncationStats, TokenBudgetBatcher
+from ..common.batching import SplitTruncationStats, TokenBudgetBatcher
+from ..common.data_utils import CCodeCleaner, CodeSample
 
 logger = logging.getLogger(__name__)
 
@@ -390,6 +390,8 @@ class QwenFrozenBackbone:
         attention_mask = torch.zeros((len(batch_seqs), max_len), dtype=torch.long)
 
         for row, seq in enumerate(batch_seqs):
+            if not seq:
+                raise ValueError("Cannot left-pad an empty token sequence.")
             input_ids[row, -len(seq) :] = torch.tensor(seq, dtype=torch.long)
             attention_mask[row, -len(seq) :] = 1
 

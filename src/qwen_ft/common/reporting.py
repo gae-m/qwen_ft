@@ -5,8 +5,8 @@ import math
 from pathlib import Path
 from typing import Any
 
-from metrics import CalibrationResult, PairedMetrics, UnpairedMetrics
-from scorer import SplitTruncationStats
+from .batching import SplitTruncationStats
+from .metrics import CalibrationResult, PairedMetrics, UnpairedMetrics
 
 logger = logging.getLogger(__name__)
 
