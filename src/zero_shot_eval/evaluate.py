@@ -1,11 +1,11 @@
 import argparse
+from dataclasses import replace
 import logging
 from pathlib import Path
-from dataclasses import replace
 
 import numpy as np
 
-from config import EvaluationConfig
+from config import EvaluationConfig, EvaluationSettings
 from data_utils import PrimeVulLoader
 from logging_utils import LoggingConfigurator
 from metrics import (
@@ -27,11 +27,11 @@ logger = logging.getLogger(__name__)
 
 
 class ZeroShotEvaluationPipeline:
-    """Orchestrates Step 1 (Unpaired) and Step 2 (Paired + Unpaired) zero-shot evaluation."""
+    """Orchestrates Step 1 (Unpaired) and Step 2 (Paired + Unpaired) evaluation."""
 
     def __init__(
         self,
-        config: EvaluationConfig,
+        config: EvaluationSettings,
         scorer: VulnerabilityScorer,
         loader: PrimeVulLoader,
     ):
@@ -43,7 +43,7 @@ class ZeroShotEvaluationPipeline:
         self._paired_evaluator = PairedEvaluator()
 
     @staticmethod
-    def validate_inputs(config: EvaluationConfig) -> None:
+    def validate_inputs(config: EvaluationSettings) -> None:
         """Verifies all configured dataset paths exist before loading the model onto GPU."""
         paths_to_check = [
             ("test_file", config.test_file),
@@ -167,6 +167,10 @@ class ZeroShotEvaluationPipeline:
         )
 
 
+def _optional_path(value: str) -> Path | None:
+    return None if value.strip().lower() in ("", "none", "null") else Path(value)
+
+
 def parse_args() -> EvaluationConfig:
     """Builds EvaluationConfig from config.py defaults, overriding only flags passed via CLI."""
     defaults = EvaluationConfig()
@@ -181,8 +185,8 @@ def parse_args() -> EvaluationConfig:
     )
     parser.add_argument(
         "--valid_file",
-        type=Path,
-        help=f"Path to primevul_valid.jsonl (default: {defaults.valid_file})",
+        type=_optional_path,
+        help=f"Path to primevul_valid.jsonl or 'none' (default: {defaults.valid_file})",
     )
     parser.add_argument(
         "--test_file",
@@ -191,8 +195,8 @@ def parse_args() -> EvaluationConfig:
     )
     parser.add_argument(
         "--valid_paired_file",
-        type=Path,
-        help=f"Path to primevul_valid_paired.jsonl (default: {defaults.valid_paired_file})",
+        type=_optional_path,
+        help=f"Path to primevul_valid_paired.jsonl or 'none' (default: {defaults.valid_paired_file})",
     )
     parser.add_argument(
         "--test_paired_file",
@@ -272,7 +276,6 @@ def main() -> None:
     pipeline = ZeroShotEvaluationPipeline(
         config=config,
         scorer=scorer,
-        # loader=PrimeVulLoader(similarity_threshold=config.similarity_threshold),
         loader=PrimeVulLoader(),
     )
 

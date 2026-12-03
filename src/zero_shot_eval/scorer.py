@@ -52,7 +52,7 @@ class VulnerabilityScorer(Protocol):
         ...
 
     def score_probabilities(
-        self, samples: Sequence[CodeSample], split_name: str = "unknown"
+        self, samples: Sequence[CodeSample], split_name: str
     ) -> np.ndarray:
         ...
 
@@ -62,9 +62,9 @@ class TokenBudgetBatcher:
 
     def __init__(
         self,
-        max_batch_tokens: int = 32768,
-        max_batch_size: int = 32,
-        max_seq_tokens: int = 8192,
+        max_batch_tokens: int,
+        max_batch_size: int,
+        max_seq_tokens: int,
     ):
         if max_batch_tokens <= 0 or max_batch_size <= 0 or max_seq_tokens <= 0:
             raise ValueError("Batcher token and batch size limits must be positive integers.")
@@ -73,7 +73,7 @@ class TokenBudgetBatcher:
         self._max_seq_tokens = max_seq_tokens
 
     def aligned_length(self, raw_length: int) -> int:
-        """Rounds up to a multiple of 64 without ever exceeding `max_seq_tokens`."""
+        """Rounds up to a multiple of 64 without exceeding `max_seq_tokens`."""
         aligned = ((raw_length + 63) // 64) * 64
         return min(self._max_seq_tokens, aligned) if raw_length <= self._max_seq_tokens else aligned
 
@@ -110,7 +110,7 @@ class ZeroShotPromptBuilder:
     )
     _SENTINEL = "<<<PRIMEVUL_CODE_SLOT>>>"
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, max_tokens: int = 8192):
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, max_tokens: int):
         self._tokenizer = tokenizer
         self._prefix_ids, self._suffix_ids = self._encode_template()
         overhead = len(self._prefix_ids) + len(self._suffix_ids)
@@ -171,11 +171,11 @@ class QwenZeroShotScorer:
     def __init__(
         self,
         model_id: str,
-        max_tokens: int = 8192,
-        max_batch_tokens: int = 32768,
-        max_batch_size: int = 32,
-        attn_implementation: str = "flash_attention_2",
-        device: str = "cuda",
+        max_tokens: int,
+        max_batch_tokens: int,
+        max_batch_size: int,
+        attn_implementation: str,
+        device: str,
     ):
         self._device = self._resolve_device(device)
         resolved_attn = self._resolve_attn_implementation(attn_implementation, self._device)
@@ -239,7 +239,7 @@ class QwenZeroShotScorer:
 
     @torch.inference_mode()
     def score_probabilities(
-        self, samples: Sequence[CodeSample], split_name: str = "unknown"
+        self, samples: Sequence[CodeSample], split_name: str
     ) -> np.ndarray:
         if not samples:
             return np.empty(0, dtype=np.float64)

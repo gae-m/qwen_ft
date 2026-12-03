@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class UnpairedEvaluationResult:
-    """Results for Step 1 (`primevul_test` calibrated on `primevul_valid`)."""
+    """Results container for Step 1 unpaired evaluation."""
 
     calibration: CalibrationResult
     unpaired_metrics: UnpairedMetrics
@@ -21,7 +21,7 @@ class UnpairedEvaluationResult:
 
 @dataclass(frozen=True)
 class PairedEvaluationResult:
-    """Results for Step 2 (`primevul_test_paired` calibrated on `primevul_valid_paired`)."""
+    """Results container for Step 2 paired evaluation (including unpaired metrics)."""
 
     calibration: CalibrationResult
     unpaired_metrics: UnpairedMetrics
@@ -31,7 +31,7 @@ class PairedEvaluationResult:
 
 @dataclass(frozen=True)
 class EvaluationReport:
-    """Complete two-step zero-shot PrimeVul evaluation report."""
+    """Top-level structured evaluation report across Step 1 and Step 2."""
 
     model_id: str
     total_truncation_events: int
@@ -43,81 +43,90 @@ class EvaluationReport:
 
 
 class ConsoleReporter:
-    """Logs a readable summary of both evaluation steps to stdout and the log file."""
+    """Formats evaluation results to the active logger."""
 
     @staticmethod
     def print_report(report: EvaluationReport) -> None:
-        s1 = report.step1_unpaired_test
-        s2 = report.step2_paired_test
+        s1 = report.step1_unpaired_test.unpaired_metrics
+        s2_unpaired = report.step2_paired_test.unpaired_metrics
+        s2_cal = report.step2_paired_test.paired_metrics_calibrated
+        s2_def = report.step2_paired_test.paired_metrics_default
 
-        logger.info("Final Two-Step Evaluation Report:")
-        lines = [
-            "=" * 82,
-            f"ZERO-SHOT PRIMEVUL EVALUATION: {report.model_id}",
-            (
-                f"Head-and-Tail Truncation Summary: unique_functions={report.unique_truncated_functions} "
-                f"(total_events_across_splits={report.total_truncation_events})"
-            ),
-            "=" * 82,
-            "[Step 1: Unpaired Evaluation -> primevul_test (calibrated on primevul_valid)]",
-            ConsoleReporter._format_calibration(s1.calibration),
-            ConsoleReporter._format_unpaired_block(s1.unpaired_metrics),
-            "-" * 82,
-            "[Step 2: Paired Evaluation -> primevul_test_paired (calibrated on primevul_valid_paired)]",
-            ConsoleReporter._format_calibration(s2.calibration),
-            ConsoleReporter._format_unpaired_block(s2.unpaired_metrics),
-            ConsoleReporter._format_paired_row("At tau_F1", s2.paired_metrics_calibrated),
-            ConsoleReporter._format_paired_row("At tau=0.50", s2.paired_metrics_default),
-            "=" * 82,
-        ]
-        for line in lines:
-            logger.info("%s", line)
-
-    @staticmethod
-    def _format_calibration(cal: CalibrationResult) -> str:
-        status = f"Valid F1={cal.valid_f1 * 100:.2f}%" if cal.is_calibrated else "Default"
-        return (
-            f"  Calibration ({cal.calibration_source} | {status}): "
-            f"tau_F1={cal.tau_f1:.4f} | tau_VDS={cal.tau_vds:.4f}"
+        logger.info("=" * 72)
+        logger.info("EVALUATION SUMMARY | Model: %s", report.model_id)
+        logger.info(
+            "Head-and-Tail Truncation: %d unique functions (%d total events across splits)",
+            report.unique_truncated_functions,
+            report.total_truncation_events,
         )
-
-    @staticmethod
-    def _format_unpaired_block(u: UnpairedMetrics) -> str:
-        return (
-            f"  Unpaired Metrics (n={u.num_samples}, tau={u.threshold:.4f}):\n"
-            f"    F1: {u.f1 * 100:5.2f}% | Precision: {u.precision * 100:5.2f}% | Recall: {u.recall * 100:5.2f}%\n"
-            f"    ROC-AUC: {u.roc_auc:.4f} | PR-AUC: {u.pr_auc:.4f}\n"
-            f"    VD-S (calibrated): {u.vds_calibrated * 100:5.2f}% (FPR={u.fpr_at_vds_calibrated * 100:.2f}%) | "
-            f"VD-S (operating point): {u.vds_operating_point * 100:5.2f}%"
+        logger.info("-" * 72)
+        logger.info(
+            "[Step 1 - Unpaired Test] (N=%d, tau=%.4f) | P=%.4f | R=%.4f | F1=%.4f | ROC-AUC=%.4f | PR-AUC=%.4f | VD-S(cal)=%.4f (FPR=%.4f) | VD-S(op)=%.4f",
+            s1.num_samples,
+            s1.threshold,
+            s1.precision,
+            s1.recall,
+            s1.f1,
+            s1.roc_auc,
+            s1.pr_auc,
+            s1.vds_calibrated,
+            s1.fpr_at_vds_calibrated,
+            s1.vds_operating_point,
         )
-
-    @staticmethod
-    def _format_paired_row(label: str, m: PairedMetrics) -> str:
-        return (
-            f"  Paired Metrics [{label:<11} | pairs={m.num_pairs} | tau={m.threshold:.4f}]:\n"
-            f"    P-C: {m.p_c * 100:5.1f}% | P-V: {m.p_v * 100:5.1f}% | "
-            f"P-B: {m.p_b * 100:5.1f}% | P-R: {m.p_r * 100:5.1f}% | "
-            f"RankAcc: {m.pairwise_rank_acc * 100:5.1f}% | Margin: {m.mean_prob_margin:+.4f}"
+        logger.info(
+            "[Step 2 - Paired Unpaired-View] (N=%d, tau=%.4f) | P=%.4f | R=%.4f | F1=%.4f | ROC-AUC=%.4f | PR-AUC=%.4f | VD-S(cal)=%.4f | VD-S(op)=%.4f",
+            s2_unpaired.num_samples,
+            s2_unpaired.threshold,
+            s2_unpaired.precision,
+            s2_unpaired.recall,
+            s2_unpaired.f1,
+            s2_unpaired.roc_auc,
+            s2_unpaired.pr_auc,
+            s2_unpaired.vds_calibrated,
+            s2_unpaired.vds_operating_point,
         )
+        logger.info(
+            "[Step 2 - Paired (Calibrated tau=%.4f)] (Pairs=%d) | P-C=%.4f | P-V=%.4f | P-B=%.4f | P-R=%.4f | RankAcc=%.4f | Margin=%.5f",
+            s2_cal.threshold,
+            s2_cal.num_pairs,
+            s2_cal.p_c,
+            s2_cal.p_v,
+            s2_cal.p_b,
+            s2_cal.p_r,
+            s2_cal.pairwise_rank_acc,
+            s2_cal.mean_prob_margin,
+        )
+        logger.info(
+            "[Step 2 - Paired (Default tau=%.4f)]    (Pairs=%d) | P-C=%.4f | P-V=%.4f | P-B=%.4f | P-R=%.4f | RankAcc=%.4f | Margin=%.5f",
+            s2_def.threshold,
+            s2_def.num_pairs,
+            s2_def.p_c,
+            s2_def.p_v,
+            s2_def.p_b,
+            s2_def.p_r,
+            s2_def.pairwise_rank_acc,
+            s2_def.mean_prob_margin,
+        )
+        logger.info("=" * 72)
 
 
 class JsonReporter:
-    """Exports the evaluation report as strict RFC 8259 JSON (`NaN`/`Inf` -> `null`)."""
+    """Serializes `EvaluationReport` into strict RFC 8259 JSON (converting NaN/Inf to null)."""
 
     @classmethod
     def save(cls, report: EvaluationReport, output_path: Path) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = cls._sanitize_floats(asdict(report))
+        sanitized = cls._sanitize(asdict(report))
         with open(output_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, allow_nan=False)
-        logger.info("Saved evaluation report to %s", output_path)
+            json.dump(sanitized, handle, indent=2, allow_nan=False)
+        logger.info("Saved evaluation JSON report to %s", output_path)
 
     @classmethod
-    def _sanitize_floats(cls, value: Any) -> Any:
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        if isinstance(value, dict):
-            return {k: cls._sanitize_floats(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [cls._sanitize_floats(item) for item in value]
-        return value
+    def _sanitize(cls, obj: Any) -> Any:
+        if isinstance(obj, float):
+            return None if (math.isnan(obj) or math.isinf(obj)) else obj
+        if isinstance(obj, dict):
+            return {k: cls._sanitize(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [cls._sanitize(v) for v in obj]
+        return obj

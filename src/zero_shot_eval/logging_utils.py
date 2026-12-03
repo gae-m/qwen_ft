@@ -6,33 +6,35 @@ from tqdm import tqdm
 
 
 class TqdmStreamHandler(logging.StreamHandler):
-    """Writes log lines via `tqdm.write` so active progress bars are never corrupted."""
+    """Console handler routing log lines through `tqdm.write` without breaking progress bars."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = self.format(record)
-            tqdm.write(msg, file=self.stream)
+            tqdm.write(msg, file=sys.stdout)
             self.flush()
         except Exception:
             self.handleError(record)
 
 
 class LoggingConfigurator:
-    """Configures root logging to emit structured messages to both stdout and a log file."""
-
-    _FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
-    _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+    """Configures dual stdout + file logging with explicit log file and verbosity level."""
 
     @classmethod
-    def configure(cls, log_file: Path, level_name: str = "INFO") -> logging.Logger:
+    def configure(cls, log_file: Path, level_name: str) -> None:
+        level = getattr(logging, level_name.upper(), None)
+        if not isinstance(level, int):
+            raise ValueError(f"Unsupported log level: {level_name}")
+
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        level = getattr(logging, level_name.upper(), logging.INFO)
+        formatter = logging.Formatter(
+            fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
 
-        formatter = logging.Formatter(fmt=cls._FORMAT, datefmt=cls._DATE_FORMAT)
-
-        stdout_handler = TqdmStreamHandler(sys.stdout)
-        stdout_handler.setLevel(level)
-        stdout_handler.setFormatter(formatter)
+        console_handler = TqdmStreamHandler()
+        console_handler.setLevel(level)
+        console_handler.setFormatter(formatter)
 
         file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
         file_handler.setLevel(level)
@@ -41,12 +43,5 @@ class LoggingConfigurator:
         root_logger = logging.getLogger()
         root_logger.setLevel(level)
         root_logger.handlers.clear()
-        root_logger.addHandler(stdout_handler)
+        root_logger.addHandler(console_handler)
         root_logger.addHandler(file_handler)
-
-        logging.getLogger("urllib3").setLevel(logging.WARNING)
-        logging.getLogger("filelock").setLevel(logging.WARNING)
-
-        logger = logging.getLogger("zeroshot_eval")
-        logger.info("Logging initialized (level=%s, log_file=%s)", level_name.upper(), log_file)
-        return logger
