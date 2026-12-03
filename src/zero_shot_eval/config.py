@@ -14,7 +14,7 @@ class EvaluationConfig:
     output_json: Path = Path("zeroshot_eval_results.json")
     log_file: Path = Path("zeroshot_eval.log")
     log_level: str = "INFO"
-    max_tokens: int = 8192
+    max_tokens: int = 16384
     max_batch_tokens: int = 32768
     max_batch_size: int = 32
     max_fpr: float = 0.005

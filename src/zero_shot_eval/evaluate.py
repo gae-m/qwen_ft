@@ -1,6 +1,7 @@
 import argparse
 import logging
 from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 
@@ -167,39 +168,92 @@ class ZeroShotEvaluationPipeline:
 
 
 def parse_args() -> EvaluationConfig:
-    parser = argparse.ArgumentParser(description="Two-Step Zero-Shot PrimeVul Evaluation")
-    parser.add_argument("--model_id", type=str, default="Qwen/Qwen2.5-Coder-3B-Instruct")
-    parser.add_argument("--valid_file", type=Path, default=None, help="Path to primevul_valid.jsonl")
-    parser.add_argument("--test_file", type=Path, required=True, help="Path to primevul_test.jsonl")
-    parser.add_argument("--valid_paired_file", type=Path, default=None, help="Path to primevul_valid_paired.jsonl")
-    parser.add_argument("--test_paired_file", type=Path, required=True, help="Path to primevul_test_paired.jsonl")
-    parser.add_argument("--output_json", type=Path, default=Path("zeroshot_eval_results.json"))
-    parser.add_argument("--log_file", type=Path, default=Path("zeroshot_eval.log"))
-    parser.add_argument("--log_level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
-    parser.add_argument("--max_tokens", type=int, default=8192)
-    parser.add_argument("--max_batch_tokens", type=int, default=32768)
-    parser.add_argument("--max_batch_size", type=int, default=32)
-    parser.add_argument("--max_fpr", type=float, default=0.005)
-    parser.add_argument("--attn_impl", type=str, default="flash_attention_2")
-    parser.add_argument("--device", type=str, default="cuda")
-    args = parser.parse_args()
-
-    return EvaluationConfig(
-        model_id=args.model_id,
-        valid_file=args.valid_file,
-        test_file=args.test_file,
-        valid_paired_file=args.valid_paired_file,
-        test_paired_file=args.test_paired_file,
-        output_json=args.output_json,
-        log_file=args.log_file,
-        log_level=args.log_level,
-        max_tokens=args.max_tokens,
-        max_batch_tokens=args.max_batch_tokens,
-        max_batch_size=args.max_batch_size,
-        max_fpr=args.max_fpr,
-        attn_implementation=args.attn_impl,
-        device=args.device,
+    """Builds EvaluationConfig from config.py defaults, overriding only flags passed via CLI."""
+    defaults = EvaluationConfig()
+    parser = argparse.ArgumentParser(
+        description="Two-Step Zero-Shot PrimeVul Evaluation",
+        argument_default=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--model_id",
+        type=str,
+        help=f"Hugging Face model ID (default: {defaults.model_id})",
+    )
+    parser.add_argument(
+        "--valid_file",
+        type=Path,
+        help=f"Path to primevul_valid.jsonl (default: {defaults.valid_file})",
+    )
+    parser.add_argument(
+        "--test_file",
+        type=Path,
+        help=f"Path to primevul_test.jsonl (default: {defaults.test_file})",
+    )
+    parser.add_argument(
+        "--valid_paired_file",
+        type=Path,
+        help=f"Path to primevul_valid_paired.jsonl (default: {defaults.valid_paired_file})",
+    )
+    parser.add_argument(
+        "--test_paired_file",
+        type=Path,
+        help=f"Path to primevul_test_paired.jsonl (default: {defaults.test_paired_file})",
+    )
+    parser.add_argument(
+        "--output_json",
+        type=Path,
+        help=f"Output JSON report path (default: {defaults.output_json})",
+    )
+    parser.add_argument(
+        "--log_file",
+        type=Path,
+        help=f"Output log file path (default: {defaults.log_file})",
+    )
+    parser.add_argument(
+        "--log_level",
+        type=str,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help=f"Logging level (default: {defaults.log_level})",
+    )
+    parser.add_argument(
+        "--max_tokens",
+        type=int,
+        help=f"Maximum total prompt tokens before Head-and-Tail truncation (default: {defaults.max_tokens})",
+    )
+    parser.add_argument(
+        "--max_batch_tokens",
+        type=int,
+        help=f"Maximum padded tokens per inference batch (default: {defaults.max_batch_tokens})",
+    )
+    parser.add_argument(
+        "--max_batch_size",
+        type=int,
+        help=f"Maximum sequences per inference batch (default: {defaults.max_batch_size})",
+    )
+    parser.add_argument(
+        "--max_fpr",
+        type=float,
+        help=f"Maximum tolerated FPR for VD-S operating point (default: {defaults.max_fpr})",
+    )
+    parser.add_argument(
+        "--default_threshold",
+        type=float,
+        help=f"Fallback decision threshold when validation splits are omitted (default: {defaults.default_threshold})",
+    )
+    parser.add_argument(
+        "--attn_impl",
+        dest="attn_implementation",
+        type=str,
+        help=f"Attention backend implementation (default: {defaults.attn_implementation})",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        help=f"Target compute device, e.g. 'cuda', 'cuda:0', or 'cpu' (default: {defaults.device})",
+    )
+
+    cli_overrides = vars(parser.parse_args())
+    return replace(defaults, **cli_overrides)
 
 
 def main() -> None:

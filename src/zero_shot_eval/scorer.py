@@ -60,9 +60,22 @@ class VulnerabilityScorer(Protocol):
 class TokenBudgetBatcher:
     """Sorts sequences by length and packs them into token-bounded rectangular batches."""
 
-    def __init__(self, max_batch_tokens: int = 32768, max_batch_size: int = 32):
+    def __init__(
+        self,
+        max_batch_tokens: int = 32768,
+        max_batch_size: int = 32,
+        max_seq_tokens: int = 8192,
+    ):
+        if max_batch_tokens <= 0 or max_batch_size <= 0 or max_seq_tokens <= 0:
+            raise ValueError("Batcher token and batch size limits must be positive integers.")
         self._max_batch_tokens = max_batch_tokens
         self._max_batch_size = max_batch_size
+        self._max_seq_tokens = max_seq_tokens
+
+    def aligned_length(self, raw_length: int) -> int:
+        """Rounds up to a multiple of 64 without ever exceeding `max_seq_tokens`."""
+        aligned = ((raw_length + 63) // 64) * 64
+        return min(self._max_seq_tokens, aligned) if raw_length <= self._max_seq_tokens else aligned
 
     def build_batches(self, lengths: Sequence[int]) -> list[list[int]]:
         sorted_indices = sorted(range(len(lengths)), key=lengths.__getitem__)
@@ -70,7 +83,7 @@ class TokenBudgetBatcher:
         current: list[int] = []
 
         for idx in sorted_indices:
-            padded_len = ((lengths[idx] + 63) // 64) * 64
+            padded_len = self.aligned_length(lengths[idx])
             projected_tokens = (len(current) + 1) * padded_len
 
             if current and (
@@ -101,7 +114,11 @@ class ZeroShotPromptBuilder:
         self._tokenizer = tokenizer
         self._prefix_ids, self._suffix_ids = self._encode_template()
         overhead = len(self._prefix_ids) + len(self._suffix_ids)
-        self._max_code_tokens = max(64, max_tokens - overhead)
+        if max_tokens <= overhead + 16:
+            raise ValueError(
+                f"max_tokens ({max_tokens}) must exceed prompt template overhead ({overhead} tokens)."
+            )
+        self._max_code_tokens = max_tokens - overhead
 
     @property
     def max_code_tokens(self) -> int:
@@ -124,7 +141,10 @@ class ZeroShotPromptBuilder:
     def _encode_template(self) -> tuple[list[int], list[int]]:
         messages = [
             {"role": "system", "content": self._SYSTEM_PROMPT},
-            {"role": "user", "content": f"Is the following C/C++ function vulnerable?\n\n```c\n{self._SENTINEL}\n```"},
+            {
+                "role": "user",
+                "content": f"Is the following C/C++ function vulnerable?\n\n```c\n{self._SENTINEL}\n```",
+            },
         ]
         rendered = self._tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
@@ -133,10 +153,9 @@ class ZeroShotPromptBuilder:
             raise ValueError("Chat template failed to preserve single code slot sentinel.")
 
         prefix, suffix = rendered.split(self._SENTINEL)
-        return (
-            self._tokenizer.encode(prefix, add_special_tokens=False),
-            self._tokenizer.encode(suffix, add_special_tokens=False),
-        )
+        prefix_ids = self._tokenizer(prefix, add_special_tokens=False, truncation=False)["input_ids"]
+        suffix_ids = self._tokenizer(suffix, add_special_tokens=False, truncation=False)["input_ids"]
+        return prefix_ids, suffix_ids
 
     def _head_tail_truncate(self, token_ids: list[int]) -> tuple[list[int], bool]:
         if len(token_ids) <= self._max_code_tokens:
@@ -177,22 +196,30 @@ class QwenZeroShotScorer:
             attn_implementation=resolved_attn,
         ).to(self._device).eval()
 
-        self._yes_ids = self._resolve_label_token_ids(("Yes", "yes", "YES"), (" Yes", " yes", " YES"))
-        self._no_ids = self._resolve_label_token_ids(("No", "no", "NO"), (" No", " no", " NO"))
+        self._yes_ids = self._collect_single_token_ids(
+            ("Yes", "yes", "YES", " Yes", " yes", " YES")
+        )
+        self._no_ids = self._collect_single_token_ids(
+            ("No", "no", "NO", " No", " no", " NO")
+        )
         if not self._yes_ids or not self._no_ids:
             raise ValueError(f"Tokenizer for {model_id} lacks single-token Yes/No IDs.")
 
-        self._last_logit_kwarg = self._detect_last_logit_kwarg()
+        self._forward_kwargs = self._detect_forward_kwargs()
         self._prompt_builder = ZeroShotPromptBuilder(self._tokenizer, max_tokens=max_tokens)
-        self._batcher = TokenBudgetBatcher(max_batch_tokens, max_batch_size)
+        self._batcher = TokenBudgetBatcher(
+            max_batch_tokens=max_batch_tokens,
+            max_batch_size=max_batch_size,
+            max_seq_tokens=max_tokens,
+        )
         self._truncation_history: list[SplitTruncationStats] = []
 
         logger.info(
-            "Scorer ready (yes_ids=%s, no_ids=%s, max_code_tokens=%d, last_logit_kwarg=%s)",
+            "Scorer ready (yes_ids=%s, no_ids=%s, max_code_tokens=%d, forward_kwargs=%s)",
             self._yes_ids,
             self._no_ids,
             self._prompt_builder.max_code_tokens,
-            self._last_logit_kwarg,
+            self._forward_kwargs,
         )
 
     @property
@@ -276,10 +303,17 @@ class QwenZeroShotScorer:
 
     def _score_batch(self, batch_seqs: list[list[int]]) -> list[float]:
         input_ids, attention_mask = self._left_pad_batch(batch_seqs)
+        if self._device.startswith("cuda"):
+            input_ids = input_ids.pin_memory().to(self._device, non_blocking=True)
+            attention_mask = attention_mask.pin_memory().to(self._device, non_blocking=True)
+        else:
+            input_ids = input_ids.to(self._device)
+            attention_mask = attention_mask.to(self._device)
+
         logits = self._model(
-            input_ids=input_ids.to(self._device, non_blocking=True),
-            attention_mask=attention_mask.to(self._device, non_blocking=True),
-            **self._last_logit_kwarg,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            **self._forward_kwargs,
         ).logits[:, -1, :].float()
 
         log_probs = torch.log_softmax(logits, dim=-1)
@@ -289,7 +323,7 @@ class QwenZeroShotScorer:
 
     def _left_pad_batch(self, batch_seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         raw_max = max(len(seq) for seq in batch_seqs)
-        max_len = ((raw_max + 63) // 64) * 64
+        max_len = self._batcher.aligned_length(raw_max)
         pad_id = self._tokenizer.pad_token_id
 
         input_ids = torch.full((len(batch_seqs), max_len), pad_id, dtype=torch.long)
@@ -309,12 +343,6 @@ class QwenZeroShotScorer:
         tokenizer.padding_side = "left"
         return tokenizer
 
-    def _resolve_label_token_ids(
-        self, primary_variants: tuple[str, ...], fallback_variants: tuple[str, ...]
-    ) -> list[int]:
-        primary = self._collect_single_token_ids(primary_variants)
-        return primary if primary else self._collect_single_token_ids(fallback_variants)
-
     def _collect_single_token_ids(self, variants: tuple[str, ...]) -> list[int]:
         ids: set[int] = set()
         for word in variants:
@@ -323,13 +351,16 @@ class QwenZeroShotScorer:
                 ids.add(encoded[0])
         return sorted(ids)
 
-    def _detect_last_logit_kwarg(self) -> dict[str, int]:
+    def _detect_forward_kwargs(self) -> dict[str, int | bool]:
         params = inspect.signature(self._model.forward).parameters
+        kwargs: dict[str, int | bool] = {}
+        if "use_cache" in params:
+            kwargs["use_cache"] = False
         if "logits_to_keep" in params:
-            return {"logits_to_keep": 1}
-        if "num_logits_to_keep" in params:
-            return {"num_logits_to_keep": 1}
-        return {}
+            kwargs["logits_to_keep"] = 1
+        elif "num_logits_to_keep" in params:
+            kwargs["num_logits_to_keep"] = 1
+        return kwargs
 
     @staticmethod
     def _resolve_device(requested: str) -> str:
@@ -343,7 +374,7 @@ class QwenZeroShotScorer:
         if requested != "flash_attention_2" or not device.startswith("cuda"):
             return "sdpa" if requested == "flash_attention_2" else requested
         has_flash = importlib.util.find_spec("flash_attn") is not None
-        major_cc = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+        major_cc = torch.cuda.get_device_capability(torch.device(device))[0]
         if not has_flash or major_cc < 8:
             logger.warning(
                 "flash_attention_2 unavailable (installed=%s, SM=%d.x); falling back to 'sdpa'.",
